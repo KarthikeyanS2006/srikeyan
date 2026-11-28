@@ -12,7 +12,7 @@ on:
         required: true
         default: "both"
   schedule:
-    - cron: "0 3 1 * *" # Monthly check on the 1st at 03:00 UTC
+    - cron: "0 3 1 * *"
 
 permissions:
   contents: write
@@ -39,16 +39,18 @@ jobs:
           TARGET_TRACK: ${{ inputs.target_track || 'all_6_12' }}
           MEDIUM_FILTER: ${{ inputs.medium_filter || 'both' }}
         run: |
+          mkdir -p tnpsc_books
           python scripts/fetch_tnpsc_books.py
 
       - name: Commit and push PDFs to GitHub
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add tnpsc_books/
+          mkdir -p tnpsc_books
+          git add -A tnpsc_books/
           if git diff --staged --quiet; then
             echo "No new PDFs to commit."
           else
-            git commit -m "Add TNPSC Samacheer Kalvi PDFs (${TARGET_TRACK:-all_6_12})"
+            git commit -m "Add TNPSC Samacheer Kalvi PDFs (${TARGET_TRACK:-all_6_12}, ${MEDIUM_FILTER:-both})"
             git push
           fi
