@@ -8,7 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 
 BASE_DIR = Path("tnpsc_books")
-MAX_FILE_BYTES = 95 * 1024 * 1024  # Keep safely under GitHub's 100 MB limit
+MAX_FILE_BYTES = 95 * 1024 * 1024
 
 CLASS_PAGES = {
     6: "https://www.tntextbooks.in/p/6th-books.html",
@@ -179,6 +179,7 @@ def download_google_drive_file(session: requests.Session, file_id: str, dest_pat
         f"https://drive.google.com/uc?export=download&id={file_id}",
         f"https://drive.usercontent.google.com/download?id={file_id}&export=download",
     ]
+    last_reason = "Google Drive download failed"
 
     for base_url in urls_to_try:
         resp = session.get(base_url, headers=HEADERS, stream=True, timeout=60, allow_redirects=True)
@@ -222,8 +223,9 @@ def download_google_drive_file(session: requests.Session, file_id: str, dest_pat
         ok, reason = write_verified_pdf(resp, dest_path)
         if ok:
             return True, reason
+        last_reason = reason
 
-    return False, reason
+    return False, last_reason
 
 
 def collect_candidate_links(session: requests.Session, page_url: str, class_num: int, track: str, medium: str):
@@ -238,11 +240,48 @@ def collect_candidate_links(session: requests.Session, page_url: str, class_num:
     soup = BeautifulSoup(resp.text, "html.parser")
     content_root = soup.find("div", class_="post-body") or soup.find("article") or soup
 
-    all_anchors = content_root.find_all("a", href=True)
-    print(f"  Found {len(all_anchors)} total <a> links on Class {class_num} page.")
+    # Walk headings and tables sequentially so each table inherits preceding headings/medium labels
+    current_heading = ""
+    anchor_entries = []
+
+    for el in content_root.find_all(["h1", "h2", "h3", "h4", "h5", "p", "table"], recursive=True):
+        if el.name in ("h1", "h2", "h3", "h4", "h5"):
+            txt = el.get_text(" ", strip=True)
+            if txt:
+                current_heading = txt
+        elif el.name == "p":
+            txt = el.get_text(" ", strip=True)
+            if txt and any(k in txt.lower() for k in ("medium", "வழி", "term", "edition")):
+                current_heading = f"{current_heading} | {txt}".strip(" |")
+        elif el.name == "table":
+            caption = el.find("caption")
+            table_heading = f"{current_heading} | {caption.get_text(' ', strip=True)}".strip(" |") if caption else current_heading
+            for tr in el.find_all("tr"):
+                cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+                row_text = " ".join(cells)
+                for a_tag in tr.find_all("a", href=True):
+                    anchor_entries.append((a_tag, table_heading, row_text, cells))
+
+    # Also capture standalone links outside tables
+    table_anchors = {item[0] for item in anchor_entries}
+    for a_tag in content_root.find_all("a", href=True):
+        if a_tag in table_anchors:
+            continue
+        parent_block = a_tag.find_parent(["li", "p", "div"])
+        prev_h = a_tag.find_previous(["h1", "h2", "h3", "h4"])
+        ctx = " | ".join(
+            p for p in [
+                prev_h.get_text(" ", strip=True) if prev_h else "",
+                parent_block.get_text(" ", strip=True) if parent_block else "",
+                a_tag.get_text(" ", strip=True),
+            ] if p
+        )
+        anchor_entries.append((a_tag, ctx, a_tag.get_text(" ", strip=True), []))
+
+    print(f"  Found {len(anchor_entries)} total <a> links on Class {class_num} page.")
 
     kept = 0
-    for a_tag in all_anchors:
+    for a_tag, sec_heading, row_text, cells in anchor_entries:
         raw_href = unwrap_redirect_url(urljoin(page_url, a_tag["href"].strip()))
         if not raw_href.startswith("http"):
             continue
@@ -251,23 +290,10 @@ def collect_candidate_links(session: requests.Session, page_url: str, class_num:
         if lower_href.endswith((".zip", ".rar", ".7z", ".epub")):
             continue
 
-        parent_row = a_tag.find_parent("tr")
-        parent_block = parent_row or a_tag.find_parent(["li", "p", "div"])
-        prev_heading = a_tag.find_previous(["h1", "h2", "h3", "h4", "caption"])
-
-        row_cells = []
-        if parent_row:
-            row_cells = [td.get_text(" ", strip=True) for td in parent_row.find_all(["td", "th"])]
-
-        context_parts = [
-            a_tag.get_text(" ", strip=True),
-            a_tag.get("title", ""),
-            " ".join(row_cells),
-            parent_block.get_text(" ", strip=True) if parent_block else "",
-            prev_heading.get_text(" ", strip=True) if prev_heading else "",
-            raw_href,
-        ]
-        context_text = " | ".join(part for part in context_parts if part)
+        link_text = a_tag.get_text(" ", strip=True)
+        context_text = " | ".join(
+            part for part in [sec_heading, row_text, link_text, a_tag.get("title", ""), raw_href] if part
+        )
 
         subject = classify_subject(context_text)
         if not subject:
@@ -277,12 +303,49 @@ def collect_candidate_links(session: requests.Session, page_url: str, class_num:
         if not matches_medium(context_text, medium):
             continue
 
-        link_label = " ".join(row_cells[:2]).strip() or a_tag.get_text(" ", strip=True) or f"class_{class_num}_{subject}"
+        label_source = cells[0] if (cells and cells[0].lower() not in ("download", "pdf", "epub", "view")) else row_text
+        link_label = label_source or link_text or f"class_{class_num}_{subject}"
         candidates.append((subject, link_label, raw_href))
         kept += 1
 
     print(f"  Matched {kept} candidate links for track={track!r}, medium={medium!r}.")
     return candidates
+
+
+def resolve_and_download(session: requests.Session, url: str, dest_path: Path) -> tuple[bool, str]:
+    drive_id = extract_google_drive_id(url)
+    if drive_id:
+        return download_google_drive_file(session, drive_id, dest_path)
+
+    resp = session.get(url, headers=HEADERS, stream=True, timeout=60, allow_redirects=True)
+    ctype = resp.headers.get("Content-Type", "").lower()
+
+    if "text/html" not in ctype:
+        return write_verified_pdf(resp, dest_path)
+
+    embedded_drive = extract_google_drive_id(resp.url)
+    if embedded_drive:
+        return download_google_drive_file(session, embedded_drive, dest_path)
+
+    html = resp.text
+    m = re.search(r"https://(?:drive|docs)\.google\.com/[^\s\"'<>]+", html)
+    if m:
+        ed_id = extract_google_drive_id(m.group(0))
+        if ed_id:
+            return download_google_drive_file(session, ed_id, dest_path)
+
+    # Check if an intermediate page on tntextbooks.in links to a PDF or Drive URL
+    soup = BeautifulSoup(html, "html.parser")
+    for a in soup.find_all("a", href=True):
+        candidate = unwrap_redirect_url(urljoin(resp.url, a["href"].strip()))
+        ed_id = extract_google_drive_id(candidate)
+        if ed_id:
+            return download_google_drive_file(session, ed_id, dest_path)
+        if candidate.lower().endswith(".pdf"):
+            pdf_resp = session.get(candidate, headers=HEADERS, stream=True, timeout=60, allow_redirects=True)
+            return write_verified_pdf(pdf_resp, dest_path)
+
+    return False, f"HTML page without PDF/Drive link ({resp.url})"
 
 
 def main():
@@ -315,33 +378,10 @@ def main():
                 continue
 
             print(f"  -> [{subject}] {label[:60]} | URL: {url}")
-            ok = False
-            reason = "No PDF stream found"
-
-            if drive_id:
-                ok, reason = download_google_drive_file(session, drive_id, dest_path)
-            else:
-                try:
-                    r = session.get(url, headers=HEADERS, stream=True, timeout=60, allow_redirects=True)
-                    ctype = r.headers.get("Content-Type", "").lower()
-                    if "text/html" in ctype:
-                        embedded_drive = extract_google_drive_id(r.url)
-                        if embedded_drive:
-                            ok, reason = download_google_drive_file(session, embedded_drive, dest_path)
-                        else:
-                            m = re.search(r"https://(?:drive|docs)\.google\.com/[^\s\"'<>]+", r.text)
-                            if m:
-                                ed_id = extract_google_drive_id(m.group(0))
-                                if ed_id:
-                                    ok, reason = download_google_drive_file(session, ed_id, dest_path)
-                                else:
-                                    reason = f"HTML page without Drive file ID ({r.url})"
-                            else:
-                                reason = f"HTML page without Drive link ({r.url})"
-                    else:
-                        ok, reason = write_verified_pdf(r, dest_path)
-                except Exception as exc:
-                    reason = f"Request error: {exc}"
+            try:
+                ok, reason = resolve_and_download(session, url, dest_path)
+            except Exception as exc:
+                ok, reason = False, f"Request error: {exc}"
 
             if ok:
                 downloaded_count += 1
